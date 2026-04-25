@@ -666,6 +666,8 @@
     let dragOffsetX = 0;
     let dragOffsetY = 0;
     let editingStickyId = null;
+    let dragDebounceTimer = null;
+    const DRAG_DEBOUNCE_MS = 200;
     
     const canvas = document.getElementById('main-canvas');
     const ctx = canvas.getContext('2d');
@@ -913,6 +915,14 @@
         selectedElement.x = pos.x - dragOffsetX;
         selectedElement.y = pos.y - dragOffsetY;
         redrawAll();
+        
+        if (dragDebounceTimer) {
+          clearTimeout(dragDebounceTimer);
+        }
+        dragDebounceTimer = setTimeout(() => {
+          socket.emit('draw_complete', { element: selectedElement });
+        }, DRAG_DEBOUNCE_MS);
+        
         return;
       }
       
@@ -940,6 +950,12 @@
     function handleMouseUp(e) {
       if (isDragging && selectedElement && selectedElement.type === 'sticky') {
         isDragging = false;
+        
+        if (dragDebounceTimer) {
+          clearTimeout(dragDebounceTimer);
+          dragDebounceTimer = null;
+        }
+        
         socket.emit('draw_complete', { element: selectedElement });
         return;
       }
@@ -1028,11 +1044,19 @@
             return element;
           }
         } else if (element.type === 'pencil') {
+          const bounds = element.bounds || computePencilBounds(element.path);
+          const tolerance = 10;
+          
+          if (x < bounds.minX - tolerance || x > bounds.maxX + tolerance ||
+              y < bounds.minY - tolerance || y > bounds.maxY + tolerance) {
+            continue;
+          }
+          
           for (let j = 0; j < element.path.length - 1; j++) {
             const dist = pointToLineDistance(x, y, 
               element.path[j].x, element.path[j].y,
               element.path[j + 1].x, element.path[j + 1].y);
-            if (dist < 10) {
+            if (dist < tolerance) {
               return element;
             }
           }
@@ -1125,12 +1149,35 @@
       }
     }
     
+    function computePencilBounds(path) {
+      if (!path || path.length === 0) return { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+      
+      let minX = Infinity, maxX = -Infinity;
+      let minY = Infinity, maxY = -Infinity;
+      
+      path.forEach(p => {
+        minX = Math.min(minX, p.x);
+        maxX = Math.max(maxX, p.x);
+        minY = Math.min(minY, p.y);
+        maxY = Math.max(maxY, p.y);
+      });
+      
+      return { minX, maxX, minY, maxY };
+    }
+    
     function addCanvasElement(element) {
       const existingIndex = canvasElements.findIndex(e => e.id === element.id);
       if (existingIndex >= 0) {
+        if (element.type === 'pencil' && element.path) {
+          element.bounds = computePencilBounds(element.path);
+        }
         canvasElements[existingIndex] = element;
         redrawAll();
         return;
+      }
+      
+      if (element.type === 'pencil' && element.path) {
+        element.bounds = computePencilBounds(element.path);
       }
       
       canvasElements.push(element);
@@ -1237,12 +1284,14 @@
       ctx.fill();
       
       ctx.fillStyle = '#333';
-      ctx.font = '14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       ctx.textBaseline = 'top';
       
       const padding = 15;
       const maxWidth = STICKY_WIDTH - padding * 2;
-      const lines = wrapText(element.text, maxWidth);
+      const stickyFont = '14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      const lines = wrapText(element.text, maxWidth, stickyFont);
+      
+      ctx.font = stickyFont;
       
       let currentY = y + padding + 25;
       lines.forEach(line => {
@@ -1261,15 +1310,21 @@
       ctx.restore();
     }
     
-    function wrapText(text, maxWidth) {
+    function wrapText(text, maxWidth, font) {
       const lines = [];
+      const previousFont = ctx.font;
+      
+      if (font) {
+        ctx.font = font;
+      }
+      
       const paragraphs = text.split('\n');
       
       paragraphs.forEach(paragraph => {
-        const words = paragraph.split('');
+        const chars = paragraph.split('');
         let currentLine = '';
         
-        words.forEach(char => {
+        chars.forEach(char => {
           const testLine = currentLine + char;
           const metrics = ctx.measureText(testLine);
           
@@ -1285,6 +1340,10 @@
           lines.push(currentLine);
         }
       });
+      
+      if (font) {
+        ctx.font = previousFont;
+      }
       
       return lines;
     }
@@ -1499,6 +1558,13 @@
     function loadInitialState() {
       if (roomData.canvasState) {
         canvasElements = roomData.canvasState;
+        
+        canvasElements.forEach(element => {
+          if (element.type === 'pencil' && element.path && !element.bounds) {
+            element.bounds = computePencilBounds(element.path);
+          }
+        });
+        
         redrawAll();
       }
       
