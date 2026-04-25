@@ -451,63 +451,6 @@
       100% { opacity: 0; }
     }
     
-    .sticky-note {
-      position: absolute;
-      width: 200px;
-      min-height: 100px;
-      background: #ffd93d;
-      padding: 15px;
-      border-radius: 4px;
-      box-shadow: 2px 2px 10px rgba(0,0,0,0.1);
-      cursor: move;
-      z-index: 80;
-      transform: rotate(1deg);
-    }
-    
-    .sticky-note:nth-child(even) {
-      transform: rotate(-1deg);
-      background: #ff9ff3;
-    }
-    
-    .sticky-note:nth-child(3n) {
-      background: #54a0ff;
-      color: white;
-    }
-    
-    .sticky-note textarea {
-      width: 100%;
-      height: 100%;
-      min-height: 70px;
-      border: none;
-      background: transparent;
-      resize: none;
-      font-size: 14px;
-      font-family: inherit;
-      outline: none;
-    }
-    
-    .sticky-note .close-btn {
-      position: absolute;
-      top: 5px;
-      right: 5px;
-      width: 20px;
-      height: 20px;
-      border: none;
-      background: rgba(0,0,0,0.1);
-      border-radius: 50%;
-      cursor: pointer;
-      font-size: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      opacity: 0;
-      transition: opacity 0.2s;
-    }
-    
-    .sticky-note:hover .close-btn {
-      opacity: 1;
-    }
-    
     .modal {
       position: fixed;
       top: 0;
@@ -672,6 +615,17 @@
     </div>
   </div>
   
+  <div class="modal" id="edit-sticky-modal">
+    <div class="modal-content">
+      <div class="modal-title">✏️ 编辑便签贴</div>
+      <textarea class="modal-input" id="edit-sticky-text" placeholder="输入便签内容..." rows="3"></textarea>
+      <div class="modal-buttons">
+        <button class="modal-btn cancel" id="edit-sticky-cancel">取消</button>
+        <button class="modal-btn confirm" id="edit-sticky-confirm">确定</button>
+      </div>
+    </div>
+  </div>
+  
   <div class="modal" id="link-modal">
     <div class="modal-content">
       <div class="modal-title">🔗 分享链接</div>
@@ -707,6 +661,12 @@
     let users = {};
     let canvasElements = [];
     
+    let selectedElement = null;
+    let isDragging = false;
+    let dragOffsetX = 0;
+    let dragOffsetY = 0;
+    let editingStickyId = null;
+    
     const canvas = document.getElementById('main-canvas');
     const ctx = canvas.getContext('2d');
     const canvasContainer = document.querySelector('.canvas-container');
@@ -717,13 +677,29 @@
     const usersContainer = document.getElementById('users-container');
     const toast = document.getElementById('toast');
     
+    const STICKY_WIDTH = 200;
+    const STICKY_HEIGHT = 150;
+    const STICKY_COLORS = ['#ffd93d', '#ff9ff3', '#54a0ff', '#5f27cd', '#00d2d3', '#ff6b6b'];
+    let stickyColorIndex = 0;
+    
     function init() {
       resizeCanvas();
+      initUsers();
       setupEventListeners();
       setupSocket();
       renderRoomInfo();
       renderUsers();
       loadInitialState();
+    }
+    
+    function initUsers() {
+      users = {};
+      if (roomData.users && Array.isArray(roomData.users)) {
+        roomData.users.forEach(u => {
+          users[u.id] = u;
+        });
+      }
+      console.log('初始化用户列表:', users);
     }
     
     function resizeCanvas() {
@@ -741,6 +717,8 @@
           document.querySelectorAll('.tool-btn').forEach(b => b.classList.remove('active'));
           btn.classList.add('active');
           currentTool = btn.dataset.tool;
+          selectedElement = null;
+          redrawAll();
           
           if (currentTool === 'sticky') {
             showStickyModal();
@@ -760,6 +738,8 @@
       canvas.addEventListener('touchstart', handleTouchStart, { passive: false });
       canvas.addEventListener('touchmove', handleTouchMove, { passive: false });
       canvas.addEventListener('touchend', handleTouchEnd);
+      
+      canvas.addEventListener('dblclick', handleDoubleClick);
       
       document.getElementById('undo-btn').addEventListener('click', undo);
       document.getElementById('redo-btn').addEventListener('click', redo);
@@ -792,6 +772,15 @@
         }
       });
       
+      document.getElementById('edit-sticky-cancel').addEventListener('click', hideEditStickyModal);
+      document.getElementById('edit-sticky-confirm').addEventListener('click', () => {
+        const newText = document.getElementById('edit-sticky-text').value;
+        if (editingStickyId) {
+          updateStickyText(editingStickyId, newText);
+        }
+        hideEditStickyModal();
+      });
+      
       document.getElementById('link-close').addEventListener('click', hideLinkModal);
       document.getElementById('link-copy').addEventListener('click', copyLink);
       
@@ -822,12 +811,14 @@
       });
       
       socket.on('user_joined', (user) => {
+        console.log('用户加入:', user);
         users[user.id] = user;
         renderUsers();
         showToast(`${user.username} 加入了房间`);
       });
       
       socket.on('user_left', (user) => {
+        console.log('用户离开:', user);
         delete users[user.id];
         removeRemoteCursor(user.id);
         renderUsers();
@@ -851,6 +842,7 @@
         canvasElements = [];
         history = [];
         historyIndex = -1;
+        selectedElement = null;
         redrawAll();
         showToast('画布已清空');
       });
@@ -869,8 +861,6 @@
     function handleMouseDown(e) {
       e.preventDefault();
       const pos = getCanvasPos(e);
-      startX = pos.x;
-      startY = pos.y;
       
       if (currentTool === 'sticky' && pendingStickyText) {
         createStickyNote(pos.x, pos.y, pendingStickyText);
@@ -879,7 +869,26 @@
         return;
       }
       
+      if (currentTool === 'select' || currentTool === 'pencil' || 
+          currentTool === 'rectangle' || currentTool === 'arrow') {
+        const clickedElement = getElementAtPosition(pos.x, pos.y);
+        
+        if (clickedElement) {
+          selectedElement = clickedElement;
+          isDragging = true;
+          dragOffsetX = pos.x - (clickedElement.type === 'sticky' ? clickedElement.x : 0);
+          dragOffsetY = pos.y - (clickedElement.type === 'sticky' ? clickedElement.y : 0);
+          redrawAll();
+          return;
+        } else {
+          selectedElement = null;
+          redrawAll();
+        }
+      }
+      
       isDrawing = true;
+      startX = pos.x;
+      startY = pos.y;
       
       if (currentTool === 'pencil') {
         currentPath = [{ x: startX, y: startY }];
@@ -899,6 +908,13 @@
       const pos = getCanvasPos(e);
       
       emitCursorMove(pos.x, pos.y);
+      
+      if (isDragging && selectedElement && selectedElement.type === 'sticky') {
+        selectedElement.x = pos.x - dragOffsetX;
+        selectedElement.y = pos.y - dragOffsetY;
+        redrawAll();
+        return;
+      }
       
       if (!isDrawing) return;
       
@@ -922,6 +938,12 @@
     }
     
     function handleMouseUp(e) {
+      if (isDragging && selectedElement && selectedElement.type === 'sticky') {
+        isDragging = false;
+        socket.emit('draw_complete', { element: selectedElement });
+        return;
+      }
+      
       if (!isDrawing) return;
       isDrawing = false;
       
@@ -955,6 +977,17 @@
       }
     }
     
+    function handleDoubleClick(e) {
+      const pos = getCanvasPos(e);
+      const element = getElementAtPosition(pos.x, pos.y);
+      
+      if (element && element.type === 'sticky') {
+        editingStickyId = element.id;
+        document.getElementById('edit-sticky-text').value = element.text;
+        showEditStickyModal();
+      }
+    }
+    
     function handleTouchStart(e) {
       if (e.touches.length === 1) {
         handleMouseDown(e);
@@ -969,6 +1002,72 @@
     
     function handleTouchEnd(e) {
       handleMouseUp(e);
+    }
+    
+    function getElementAtPosition(x, y) {
+      for (let i = canvasElements.length - 1; i >= 0; i--) {
+        const element = canvasElements[i];
+        
+        if (element.type === 'sticky') {
+          if (x >= element.x && x <= element.x + STICKY_WIDTH &&
+              y >= element.y && y <= element.y + STICKY_HEIGHT) {
+            return element;
+          }
+        } else if (element.type === 'rectangle') {
+          const minX = Math.min(element.startX, element.endX);
+          const maxX = Math.max(element.startX, element.endX);
+          const minY = Math.min(element.startY, element.endY);
+          const maxY = Math.max(element.startY, element.endY);
+          if (x >= minX - 10 && x <= maxX + 10 &&
+              y >= minY - 10 && y <= maxY + 10) {
+            return element;
+          }
+        } else if (element.type === 'arrow') {
+          const dist = pointToLineDistance(x, y, element.startX, element.startY, element.endX, element.endY);
+          if (dist < 10) {
+            return element;
+          }
+        } else if (element.type === 'pencil') {
+          for (let j = 0; j < element.path.length - 1; j++) {
+            const dist = pointToLineDistance(x, y, 
+              element.path[j].x, element.path[j].y,
+              element.path[j + 1].x, element.path[j + 1].y);
+            if (dist < 10) {
+              return element;
+            }
+          }
+        }
+      }
+      return null;
+    }
+    
+    function pointToLineDistance(px, py, x1, y1, x2, y2) {
+      const A = px - x1;
+      const B = py - y1;
+      const C = x2 - x1;
+      const D = y2 - y1;
+      
+      const dot = A * C + B * D;
+      const lenSq = C * C + D * D;
+      let param = -1;
+      
+      if (lenSq !== 0) param = dot / lenSq;
+      
+      let xx, yy;
+      if (param < 0) {
+        xx = x1;
+        yy = y1;
+      } else if (param > 1) {
+        xx = x2;
+        yy = y2;
+      } else {
+        xx = x1 + param * C;
+        yy = y1 + param * D;
+      }
+      
+      const dx = px - xx;
+      const dy = py - yy;
+      return Math.sqrt(dx * dx + dy * dy);
     }
     
     function drawPreview(x, y) {
@@ -1027,6 +1126,13 @@
     }
     
     function addCanvasElement(element) {
+      const existingIndex = canvasElements.findIndex(e => e.id === element.id);
+      if (existingIndex >= 0) {
+        canvasElements[existingIndex] = element;
+        redrawAll();
+        return;
+      }
+      
       canvasElements.push(element);
       history = history.slice(0, historyIndex + 1);
       history.push({ action: 'add', element });
@@ -1040,6 +1146,18 @@
         const element = canvasElements.splice(index, 1)[0];
         history.push({ action: 'remove', element });
         historyIndex++;
+        if (selectedElement && selectedElement.id === elementId) {
+          selectedElement = null;
+        }
+        redrawAll();
+      }
+    }
+    
+    function updateStickyText(elementId, newText) {
+      const element = canvasElements.find(e => e.id === elementId);
+      if (element) {
+        element.text = newText;
+        socket.emit('draw_complete', { element });
         redrawAll();
       }
     }
@@ -1048,96 +1166,152 @@
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       
       canvasElements.forEach(element => {
-        ctx.strokeStyle = element.color;
-        ctx.fillStyle = element.color;
-        ctx.lineWidth = 2;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
+        drawElement(element, element === selectedElement);
+      });
+    }
+    
+    function drawElement(element, isSelected) {
+      ctx.strokeStyle = element.color;
+      ctx.fillStyle = element.color;
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      
+      if (element.type === 'pencil' && element.path.length > 1) {
+        ctx.beginPath();
+        ctx.moveTo(element.path[0].x, element.path[0].y);
+        for (let i = 1; i < element.path.length; i++) {
+          ctx.lineTo(element.path[i].x, element.path[i].y);
+        }
+        ctx.stroke();
+      } else if (element.type === 'rectangle') {
+        const width = element.endX - element.startX;
+        const height = element.endY - element.startY;
+        ctx.strokeRect(element.startX, element.startY, width, height);
         
-        if (element.type === 'pencil' && element.path.length > 1) {
-          ctx.beginPath();
-          ctx.moveTo(element.path[0].x, element.path[0].y);
-          for (let i = 1; i < element.path.length; i++) {
-            ctx.lineTo(element.path[i].x, element.path[i].y);
+        if (isSelected) {
+          drawSelectionBox(element.startX, element.startY, width, height);
+        }
+      } else if (element.type === 'arrow') {
+        drawArrow(element.startX, element.startY, element.endX, element.endY, element.color);
+        
+        if (isSelected) {
+          const minX = Math.min(element.startX, element.endX) - 10;
+          const minY = Math.min(element.startY, element.endY) - 10;
+          const maxX = Math.max(element.startX, element.endX) + 10;
+          const maxY = Math.max(element.startY, element.endY) + 10;
+          drawSelectionBox(minX, minY, maxX - minX, maxY - minY);
+        }
+      } else if (element.type === 'sticky') {
+        drawStickyNote(element, isSelected);
+      }
+    }
+    
+    function drawStickyNote(element, isSelected) {
+      const x = element.x;
+      const y = element.y;
+      const color = element.stickyColor || STICKY_COLORS[0];
+      
+      ctx.save();
+      
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(x + 5, y);
+      ctx.lineTo(x + STICKY_WIDTH - 5, y);
+      ctx.quadraticCurveTo(x + STICKY_WIDTH, y, x + STICKY_WIDTH, y + 5);
+      ctx.lineTo(x + STICKY_WIDTH, y + STICKY_HEIGHT - 5);
+      ctx.quadraticCurveTo(x + STICKY_WIDTH, y + STICKY_HEIGHT, x + STICKY_WIDTH - 5, y + STICKY_HEIGHT);
+      ctx.lineTo(x + 5, y + STICKY_HEIGHT);
+      ctx.quadraticCurveTo(x, y + STICKY_HEIGHT, x, y + STICKY_HEIGHT - 5);
+      ctx.lineTo(x, y + 5);
+      ctx.quadraticCurveTo(x, y, x + 5, y);
+      ctx.fill();
+      
+      ctx.fillStyle = 'rgba(0,0,0,0.1)';
+      ctx.beginPath();
+      ctx.moveTo(x, y + 10);
+      ctx.lineTo(x + STICKY_WIDTH, y + 10);
+      ctx.lineTo(x + STICKY_WIDTH - 20, y + 30);
+      ctx.lineTo(x + 20, y + 30);
+      ctx.closePath();
+      ctx.fill();
+      
+      ctx.fillStyle = '#333';
+      ctx.font = '14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.textBaseline = 'top';
+      
+      const padding = 15;
+      const maxWidth = STICKY_WIDTH - padding * 2;
+      const lines = wrapText(element.text, maxWidth);
+      
+      let currentY = y + padding + 25;
+      lines.forEach(line => {
+        ctx.fillText(line, x + padding, currentY);
+        currentY += 20;
+      });
+      
+      if (isSelected) {
+        ctx.strokeStyle = '#667eea';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([5, 5]);
+        ctx.strokeRect(x - 2, y - 2, STICKY_WIDTH + 4, STICKY_HEIGHT + 4);
+        ctx.setLineDash([]);
+      }
+      
+      ctx.restore();
+    }
+    
+    function wrapText(text, maxWidth) {
+      const lines = [];
+      const paragraphs = text.split('\n');
+      
+      paragraphs.forEach(paragraph => {
+        const words = paragraph.split('');
+        let currentLine = '';
+        
+        words.forEach(char => {
+          const testLine = currentLine + char;
+          const metrics = ctx.measureText(testLine);
+          
+          if (metrics.width > maxWidth && currentLine !== '') {
+            lines.push(currentLine);
+            currentLine = char;
+          } else {
+            currentLine = testLine;
           }
-          ctx.stroke();
-        } else if (element.type === 'rectangle') {
-          const width = element.endX - element.startX;
-          const height = element.endY - element.startY;
-          ctx.strokeRect(element.startX, element.startY, width, height);
-        } else if (element.type === 'arrow') {
-          drawArrow(element.startX, element.startY, element.endX, element.endY, element.color);
+        });
+        
+        if (currentLine) {
+          lines.push(currentLine);
         }
       });
+      
+      return lines;
+    }
+    
+    function drawSelectionBox(x, y, width, height) {
+      ctx.strokeStyle = '#667eea';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 5]);
+      ctx.strokeRect(x - 5, y - 5, width + 10, height + 10);
+      ctx.setLineDash([]);
     }
     
     function createStickyNote(x, y, text) {
       const element = {
         id: generateId(),
         type: 'sticky',
-        x: x - 100,
-        y: y - 50,
+        x: x - STICKY_WIDTH / 2,
+        y: y - STICKY_HEIGHT / 2,
         text: text,
         color: currentColor,
+        stickyColor: STICKY_COLORS[stickyColorIndex],
         userId: roomData.userId
       };
+      stickyColorIndex = (stickyColorIndex + 1) % STICKY_COLORS.length;
+      
       addCanvasElement(element);
       socket.emit('draw_complete', { element });
-      renderStickyNotes();
-    }
-    
-    function renderStickyNotes() {
-      document.querySelectorAll('.sticky-note').forEach(el => el.remove());
-      
-      canvasElements.filter(e => e.type === 'sticky').forEach(note => {
-        const div = document.createElement('div');
-        div.className = 'sticky-note';
-        div.style.left = note.x + 'px';
-        div.style.top = note.y + 'px';
-        div.dataset.id = note.id;
-        
-        div.innerHTML = `
-          <button class="close-btn">×</button>
-          <textarea readonly>${note.text}</textarea>
-        `;
-        
-        const closeBtn = div.querySelector('.close-btn');
-        closeBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          removeCanvasElement(note.id);
-          socket.emit('undo', { elementId: note.id });
-          renderStickyNotes();
-        });
-        
-        let isDragging = false;
-        let dragOffsetX, dragOffsetY;
-        
-        div.addEventListener('mousedown', (e) => {
-          if (e.target === closeBtn || e.target.tagName === 'TEXTAREA') return;
-          isDragging = true;
-          dragOffsetX = e.clientX - note.x;
-          dragOffsetY = e.clientY - note.y;
-          div.style.zIndex = 90;
-        });
-        
-        document.addEventListener('mousemove', (e) => {
-          if (!isDragging) return;
-          note.x = e.clientX - dragOffsetX;
-          note.y = e.clientY - dragOffsetY;
-          div.style.left = note.x + 'px';
-          div.style.top = note.y + 'px';
-        });
-        
-        document.addEventListener('mouseup', () => {
-          if (isDragging) {
-            isDragging = false;
-            div.style.zIndex = 80;
-            socket.emit('draw_complete', { element: note });
-          }
-        });
-        
-        canvasContainer.appendChild(div);
-      });
     }
     
     function emitCursorMove(x, y) {
@@ -1203,7 +1377,7 @@
         canvasElements = [];
         history = [];
         historyIndex = -1;
-        document.querySelectorAll('.sticky-note').forEach(el => el.remove());
+        selectedElement = null;
         redrawAll();
         socket.emit('clear_canvas');
         showToast('画布已清空');
@@ -1308,10 +1482,7 @@
     }
     
     function renderUsers() {
-      users = {};
-      roomData.users.forEach(u => {
-        users[u.id] = u;
-      });
+      console.log('渲染用户列表, 当前users:', users);
       
       usersContainer.innerHTML = '';
       
@@ -1329,7 +1500,6 @@
       if (roomData.canvasState) {
         canvasElements = roomData.canvasState;
         redrawAll();
-        renderStickyNotes();
       }
       
       if (roomData.chatHistory) {
@@ -1344,6 +1514,15 @@
     
     function hideStickyModal() {
       document.getElementById('sticky-modal').classList.remove('show');
+    }
+    
+    function showEditStickyModal() {
+      document.getElementById('edit-sticky-modal').classList.add('show');
+    }
+    
+    function hideEditStickyModal() {
+      document.getElementById('edit-sticky-modal').classList.remove('show');
+      editingStickyId = null;
     }
     
     function triggerFlashNotification() {

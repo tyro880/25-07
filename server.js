@@ -38,7 +38,8 @@ function getOrCreateRoom(roomId) {
       chatHistory: [],
       lastActivity: Date.now(),
       isPermanent: false,
-      permanentId: null
+      permanentId: null,
+      colorIndex: 0
     });
   }
   return rooms.get(roomId);
@@ -83,7 +84,8 @@ io.on('connection', (socket) => {
     
     currentRoomId = roomId;
     currentUsername = data.username || 'Guest';
-    currentUserColor = getNextColor();
+    currentUserColor = userColors[room.colorIndex];
+    room.colorIndex = (room.colorIndex + 1) % userColors.length;
     
     socket.join(roomId);
     room.users.set(socket.id, {
@@ -123,7 +125,8 @@ io.on('connection', (socket) => {
     
     currentRoomId = roomId;
     currentUsername = data.username || 'Guest';
-    currentUserColor = getNextColor();
+    currentUserColor = userColors[room.colorIndex];
+    room.colorIndex = (room.colorIndex + 1) % userColors.length;
     
     socket.join(roomId);
     room.users.set(socket.id, {
